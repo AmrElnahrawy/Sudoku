@@ -16,10 +16,10 @@ Conventions
               no candidates left       -> 0   (dead end: board is inconsistent)
 - PEERS   : INTERNAL. PEERS[i] = tuple of the 20 indices sharing a row, column,
             or box with cell i.
-- log     : list of event dicts (see "Trace events" below).
+- log     : list of event dicts (see "Trace events" below), or None to skip logging.
 
-Bit tricks you will need (all on plain Python ints)
----------------------------------------------------
+Bit tricks used (all on plain Python ints)
+------------------------------------------
   value v -> bit            :  1 << (v - 1)
   has value v?              :  mask & (1 << (v - 1))
   remove value v            :  mask & ~(1 << (v - 1))
@@ -36,11 +36,32 @@ Trace events (the frontend replays these, one dict per step)
   {"type": "backtrack", "cell": [r, c], "value": v}          # that guess failed and was undone
 Cells are lists [r, c] (not tuples, not indices) in events so they serialize
 to JSON cleanly. Domains in events are sorted lists of values, NOT masks.
+
+Replay note: after a "backtrack" event the frontend must restore every domain
+and cell to what they were just before the matching "guess" event (keep a
+stack of snapshots: push on "guess", pop on "backtrack").
+
+Stats (returned by solve / benchmark)
+-------------------------------------
+  assignments  : times a value was committed to a cell, either by a guess or
+                 because AC-3 reduced a cell to a single value. Work done in
+                 failed branches is counted too.
+  backtracks   : guesses that failed and were undone.
+  ac3_removals : values removed from domains by AC-3 (solve only).
 """
+
+import random
+import time
+from collections import deque
 
 ALL = 0b111111111  # 511: all nine values possible
 
-DIFFICULTY_CLUES = {"easy": 38, "medium": 30, "hard": 25}  # clues left on the board
+DIFFICULTY_CLUES = {"easy": 38, "medium": 30, "hard": 25}  # target clues left on the board
+
+# The plain backtracking benchmark has no pruning and can take minutes on a
+# nasty puzzle. It gives up after this many value placements so the server
+# never hangs; benchmark() then reports solved=False and gave_up=True.
+BACKTRACK_NODE_LIMIT = 2_000_000
 
 
 # ---------------------------------------------------------------------------
@@ -49,24 +70,29 @@ DIFFICULTY_CLUES = {"easy": 38, "medium": 30, "hard": 25}  # clues left on the b
 
 def idx(r, c):
     """Return the flat index of cell (r, c)."""
-    # TODO: return r * 9 + c.
-    pass
+    return r * 9 + c
 
 
 def cell_of(i):
     """Return [r, c] for flat index i (a list, ready for JSON events)."""
-    # TODO: divmod(i, 9) as a list.
-    pass
+    r, c = divmod(i, 9)
+    return [r, c]
 
 
 def mask_to_values(mask):
     """Return the sorted list of values contained in a bitmask.
     Example: 0b100010010 -> [2, 5, 9]."""
-    # TODO:
-    # - Loop v from 1 to 9 and keep v when bit (v - 1) is set.
-    # - Used ONLY when writing log events and building the final grid;
-    #   the search itself should never need this.
-    pass
+    return [v for v in range(1, 10) if mask & (1 << (v - 1))]
+
+
+def _is_single(mask):
+    """True when exactly one bit is set."""
+    return mask != 0 and (mask & (mask - 1)) == 0
+
+
+def _grid_from_domains(domains):
+    """Build the 9x9 grid from a list of SINGLETON masks (bit_length = value)."""
+    return [[domains[r * 9 + c].bit_length() for c in range(9)] for r in range(9)]
 
 
 # ---------------------------------------------------------------------------
@@ -75,23 +101,33 @@ def mask_to_values(mask):
 
 def build_peers():
     """Return PEERS: a list of 81 tuples, each holding the 20 peer indices."""
-    # TODO:
-    # - For every cell, collect the other cells in the same row, same column,
-    #   and same 3x3 box (use index = r * 9 + c).
-    # - Remove the cell itself. Each tuple must have exactly 20 entries.
-    # - Compute this ONCE at module level (PEERS = build_peers()) and reuse it
-    #   everywhere; never rebuild it per call.
-    pass
+    peers = []
+    for i in range(81):
+        r, c = divmod(i, 9)
+        s = set()
+        for k in range(9):
+            s.add(r * 9 + k)  # same row
+            s.add(k * 9 + c)  # same column
+        br, bc = r // 3 * 3, c // 3 * 3
+        for dr in range(3):
+            for dc in range(3):
+                s.add((br + dr) * 9 + bc + dc)  # same 3x3 box
+        s.discard(i)
+        peers.append(tuple(sorted(s)))
+    return peers
+
+
+PEERS = build_peers()
 
 
 def init_domains(board):
     """Return the flat list of 81 bitmasks built from the board."""
-    # TODO:
-    # - Given cell (value != 0)  -> mask with only that value's bit set.
-    # - Empty cell (value == 0)  -> ALL (511).
-    # - This is the "initial domain reduction" step from the spec.
-    # - Do NOT prune by peers here; that is AC-3's job (so the log can show it).
-    pass
+    domains = []
+    for r in range(9):
+        for c in range(9):
+            v = board[r][c]
+            domains.append((1 << (v - 1)) if v else ALL)
+    return domains
 
 
 # ---------------------------------------------------------------------------
@@ -100,14 +136,17 @@ def init_domains(board):
 
 def find_conflicts(board):
     """Return a list of [r, c] cells that duplicate a non-zero value with a peer."""
-    # TODO:
-    # - For every non-empty cell, check whether any peer holds the same value.
-    # - If so, include BOTH cells of the clash (no duplicates in the result list).
-    # - Empty cells (0) never conflict.
-    # - Works on the plain board (not on domains). Used for the per-entry
-    #   highlighting AND as the first validation step.
-    # - Return plain lists [r, c], not tuples or indices.
-    pass
+    flat = [v for row in board for v in row]
+    bad = set()
+    for i in range(81):
+        v = flat[i]
+        if v == 0:
+            continue
+        for j in PEERS[i]:
+            if flat[j] == v:
+                bad.add(i)
+                bad.add(j)
+    return [cell_of(i) for i in sorted(bad)]
 
 
 # ---------------------------------------------------------------------------
@@ -117,33 +156,137 @@ def find_conflicts(board):
 def revise(domains, xi, xj, log):
     """Remove values from domains[xi] that have no support in domains[xj].
     xi and xj are flat indices. Return True if domains[xi] changed."""
-    # TODO:
-    # - The constraint is "xi != xj". A value v in xi has support unless
-    #   domains[xj] is EXACTLY the single bit of v.
-    # - So: if domains[xj] is a singleton and that bit is set in domains[xi],
-    #   clear it from domains[xi] (one AND with the inverted bit). Nothing else
-    #   can ever be removed by this arc.
-    # - When removing, append a "revise" event to log: xi/xj converted with
-    #   cell_of, the removed value (domains[xj].bit_length()), and the NEW
-    #   domain of xi via mask_to_values.
-    # - Return whether anything was removed.
-    pass
+    mj = domains[xj]
+    # Constraint is xi != xj. A value v in xi lacks support only when xj's domain
+    # is exactly {v}. Anything else leaves xj a different value to pick.
+    if _is_single(mj) and domains[xi] & mj:
+        domains[xi] &= ~mj
+        if log is not None:
+            log.append({
+                "type": "revise",
+                "xi": cell_of(xi),
+                "xj": cell_of(xj),
+                "removed": mj.bit_length(),
+                "domain": mask_to_values(domains[xi]),
+            })
+        return True
+    return False
 
 
-def ac3(domains, log, queue=None):
+def ac3(domains, log, queue=None, stats=None):
     """Enforce arc consistency in place on the list `domains`.
-    Return False if any domain becomes empty (mask 0), True otherwise."""
-    # TODO:
-    # - If queue is None, start with ALL arcs (xi, xj) for every cell xi and every
-    #   peer xj in PEERS[xi] (81 * 20 = 1,620 ordered pairs). Use collections.deque.
-    # - Pop (xi, xj); if revise(domains, xi, xj, log) removed something:
-    #     * if domains[xi] == 0 -> return False
-    #     * otherwise re-enqueue (xk, xi) for every xk in PEERS[xi] except xj.
-    # - Return True when the queue is empty.
-    # - The optional `queue` parameter lets the search re-run AC-3 after a guess,
-    #   seeded only with the arcs (xk, guessed_cell) for its peers, which is much
-    #   faster than all 1,620 arcs.
-    pass
+    Return False if any domain becomes empty (mask 0), True otherwise.
+
+    `queue` (optional): starting arcs. Default is all 1,620 arcs.
+    `stats` (optional): dict whose "ac3_removals" counter is incremented."""
+    if queue is None:
+        queue = deque((xi, xj) for xi in range(81) for xj in PEERS[xi])
+    while queue:
+        xi, xj = queue.popleft()
+        if revise(domains, xi, xj, log):
+            if stats is not None:
+                stats["ac3_removals"] += 1
+            if domains[xi] == 0:
+                return False
+            for xk in PEERS[xi]:
+                if xk != xj:
+                    queue.append((xk, xi))
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Search core (internal): MAC = maintain arc consistency while backtracking
+# ---------------------------------------------------------------------------
+
+def _record_assigns(before, after, log, stats, skip=None):
+    """Count (and log) cells that went from several candidates to exactly one
+    between the `before` and `after` domain lists. `skip` is the guessed cell,
+    which already has its own "guess" event."""
+    for i in range(81):
+        if i == skip:
+            continue
+        if before[i].bit_count() > 1 and after[i].bit_count() == 1:
+            stats["assignments"] += 1
+            if log is not None:
+                log.append({
+                    "type": "assign",
+                    "cell": cell_of(i),
+                    "value": after[i].bit_length(),
+                })
+
+
+def _dfs(domains, log, stats, on_solution):
+    """Search from arc-consistent `domains`. Never mutates `domains`.
+    `on_solution(domains)` is called with the all-singleton domains of every
+    solution found; if it returns True the whole search stops and _dfs returns
+    True. Returns False when the search space is exhausted."""
+    # MRV: the undecided cell with the fewest candidates.
+    best, best_n = -1, 10
+    for i in range(81):
+        n = domains[i].bit_count()
+        if 1 < n < best_n:
+            best, best_n = i, n
+            if n == 2:
+                break
+    if best == -1:
+        # Every cell is a singleton and the board is arc-consistent, so no two
+        # peers share a value: this is a complete valid grid.
+        return on_solution(domains)
+
+    mask = domains[best]
+    for v in range(1, 10):
+        bit = 1 << (v - 1)
+        if not mask & bit:
+            continue
+        child = domains[:]
+        child[best] = bit
+        stats["assignments"] += 1
+        if log is not None:
+            log.append({"type": "guess", "cell": cell_of(best), "value": v})
+        # Only the arcs pointing into the guessed cell can be affected.
+        queue = deque((xk, best) for xk in PEERS[best])
+        if ac3(child, log, queue, stats):
+            _record_assigns(domains, child, log, stats, skip=best)
+            if _dfs(child, log, stats, on_solution):
+                return True
+        stats["backtracks"] += 1
+        if log is not None:
+            log.append({"type": "backtrack", "cell": cell_of(best), "value": v})
+    return False
+
+
+def _solve_core(board, log):
+    """Shared by solve() and benchmark(). Return (solved, solution, stats)."""
+    stats = {"assignments": 0, "backtracks": 0, "ac3_removals": 0}
+    domains = init_domains(board)
+    before = domains[:]
+    if not ac3(domains, log, None, stats):
+        return False, None, stats
+    _record_assigns(before, domains, log, stats)
+
+    found = []
+
+    def on_solution(d):
+        found.append(d[:])
+        return True
+
+    if _dfs(domains, log, stats, on_solution):
+        return True, _grid_from_domains(found[0]), stats
+    return False, None, stats
+
+
+def _count_from_domains(domains, limit):
+    """Count solutions from arc-consistent domains, stopping at `limit`."""
+    if limit <= 0:
+        return 0
+    count = [0]
+
+    def on_solution(d):
+        count[0] += 1
+        return count[0] >= limit
+
+    _dfs(domains, None, {"assignments": 0, "backtracks": 0, "ac3_removals": 0}, on_solution)
+    return count[0]
 
 
 # ---------------------------------------------------------------------------
@@ -158,52 +301,37 @@ def solve(board):
           "log":      list of trace events,
           "stats":    {"assignments": int, "backtracks": int, "ac3_removals": int}
         }
-    Must NOT modify the input board."""
-    # TODO:
-    # 1. Build domains with init_domains, run ac3. If it returns False ->
-    #    solved False, solution None.
-    # 2. A cell is "decided" when its mask is a singleton. Log an "assign" event
-    #    for each newly decided cell (value = mask.bit_length()).
-    #    Spec's loop: AC-3 already propagates singletons through the queue, so
-    #    one run reaches the fixed point; the "assign" events are for display.
-    # 3. If every mask is a singleton -> solved. If any mask is 0 -> fail.
-    # 4. Otherwise AC-3 has stalled: pick the undecided cell with the FEWEST
-    #    candidates (MRV, using bit_count). For each of its values in a FIXED
-    #    ascending order (reproducible runs):
-    #       - copy domains with domains[:], set that cell's mask to the single
-    #         bit, log a "guess" event, run ac3 with a queue seeded from that cell,
-    #       - recurse; on failure log a "backtrack" event and try the next value.
-    # 5. Count assignments / backtracks / removals in `stats`.
-    # 6. Build the final 9x9 grid from the singleton masks (bit_length).
-    pass
+    Does NOT modify the input board. If the board is unsolvable, "log" still
+    holds the events up to the point of failure."""
+    log = []
+    solved, solution, stats = _solve_core(board, log)
+    return {"solved": solved, "solution": solution, "log": log, "stats": stats}
 
 
 def count_solutions(board, limit=2):
     """Return the number of solutions, stopping once `limit` is reached
     (so the result is 0, 1, ..., limit)."""
-    # TODO:
-    # - Same search as solve(), but do NOT stop at the first solution:
-    #   keep a counter and abort the whole search when it reaches `limit`.
-    # - No logging: pass a throwaway list to ac3, or add a flag that skips
-    #   building events (building events is wasted work here).
-    # - Must work on an empty board (returns `limit` quickly) and on unsolvable
-    #   boards (returns 0).
-    # - Does not modify the input board.
-    pass
+    domains = init_domains(board)
+    if not ac3(domains, None, None, None):
+        return 0
+    return _count_from_domains(domains, limit)
 
 
 def validate(board):
     """Return {"conflicts": [[r, c], ...], "status": one of
     "conflict" | "unsolvable" | "unique" | "multiple"}."""
-    # TODO:
-    # 1. conflicts = find_conflicts(board). If non-empty -> status "conflict".
-    # 2. Otherwise build domains + run ac3 with a throwaway log.
-    #    If it returns False -> status "unsolvable" (quick reject).
-    # 3. Otherwise n = count_solutions(board, limit=2):
-    #       0 -> "unsolvable", 1 -> "unique", 2 -> "multiple".
-    # 4. "conflicts" is always present (empty list when there are none).
-    # - Remember: passing AC-3 does NOT prove solvability; step 3 is required.
-    pass
+    conflicts = find_conflicts(board)
+    if conflicts:
+        return {"conflicts": conflicts, "status": "conflict"}
+
+    domains = init_domains(board)
+    if not ac3(domains, None, None, None):
+        return {"conflicts": [], "status": "unsolvable"}
+
+    # Passing AC-3 does NOT prove solvability, so search for real.
+    n = _count_from_domains(domains, 2)
+    status = {0: "unsolvable", 1: "unique"}.get(n, "multiple")
+    return {"conflicts": [], "status": status}
 
 
 # ---------------------------------------------------------------------------
@@ -212,51 +340,185 @@ def validate(board):
 
 def generate_full_grid():
     """Return a complete valid 9x9 grid (list of lists)."""
-    # TODO:
-    # - Randomized backtracking: fill cells in order; for each cell try the
-    #   values 1..9 in SHUFFLED order, skipping those already used.
-    # - Bitmask tip: keep 27 "used digits" masks (9 rows, 9 columns, 9 boxes).
-    #   Candidates for a cell = ALL & ~(row_used | col_used | box_used).
-    #   Place = OR the bit into the three masks; undo = AND with the inverted bit.
-    # - Backtrack when a cell has no candidates.
-    # - (Tip: seeding the first row with a random permutation speeds it up.)
-    pass
+    rows = [0] * 9
+    cols = [0] * 9
+    boxes = [0] * 9
+    grid = [[0] * 9 for _ in range(9)]
+
+    # Seeding the first row with a random permutation removes a lot of dead ends.
+    first = list(range(1, 10))
+    random.shuffle(first)
+    for c, v in enumerate(first):
+        bit = 1 << (v - 1)
+        grid[0][c] = v
+        rows[0] |= bit
+        cols[c] |= bit
+        boxes[c // 3] |= bit
+
+    def fill(pos):
+        if pos == 81:
+            return True
+        r, c = divmod(pos, 9)
+        b = r // 3 * 3 + c // 3
+        avail = ALL & ~(rows[r] | cols[c] | boxes[b])
+        vals = mask_to_values(avail)
+        random.shuffle(vals)
+        for v in vals:
+            bit = 1 << (v - 1)
+            grid[r][c] = v
+            rows[r] |= bit
+            cols[c] |= bit
+            boxes[b] |= bit
+            if fill(pos + 1):
+                return True
+            grid[r][c] = 0
+            rows[r] &= ~bit
+            cols[c] &= ~bit
+            boxes[b] &= ~bit
+        return False
+
+    fill(9)  # row 0 is already placed
+    return grid
 
 
 def generate(difficulty="medium", unique=True):
-    """Return a puzzle board for difficulty in {"easy", "medium", "hard"}."""
-    # TODO:
-    # - Start from generate_full_grid().
-    # - Visit all 81 cells in random order and try blanking each one, until the
-    #   number of remaining clues reaches DIFFICULTY_CLUES[difficulty]
-    #   (or no more cells can be removed).
-    # - If unique is True: after blanking a cell, run count_solutions(board, 2);
-    #   if it is not exactly 1, put the value back.
-    # - Removing cells from a valid full grid always keeps the puzzle solvable.
-    # - Raise ValueError for an unknown difficulty.
-    pass
+    """Return a puzzle board for difficulty in {"easy", "medium", "hard"}.
+
+    Blanks cells of a random full grid, one at a time in random order, until the
+    target clue count is reached. With unique=True a blanking is undone when it
+    would leave more than one solution, so very low targets ("hard") can end a
+    few clues above the target when no more cells can be removed safely."""
+    if difficulty not in DIFFICULTY_CLUES:
+        raise ValueError(
+            "difficulty must be one of: " + ", ".join(DIFFICULTY_CLUES)
+        )
+    target = DIFFICULTY_CLUES[difficulty]
+    board = generate_full_grid()
+
+    order = list(range(81))
+    random.shuffle(order)
+    clues = 81
+    for i in order:
+        if clues <= target:
+            break
+        r, c = divmod(i, 9)
+        saved = board[r][c]
+        board[r][c] = 0
+        if unique and count_solutions(board, 2) != 1:
+            board[r][c] = saved  # removing it made the puzzle ambiguous
+        else:
+            clues -= 1
+    return board
 
 
 # ---------------------------------------------------------------------------
 # Benchmark (for the report table)
 # ---------------------------------------------------------------------------
 
+class _GiveUp(Exception):
+    """Raised inside the plain backtracking benchmark when the node limit is hit."""
+
+
+def _plain_backtrack(board):
+    """Plain backtracking: first empty cell in row-major order, values ascending,
+    no AC-3 and no MRV. Return (solved, stats, gave_up)."""
+    rows = [0] * 9
+    cols = [0] * 9
+    boxes = [0] * 9
+    empties = []
+    stats = {"assignments": 0, "backtracks": 0}
+
+    for r in range(9):
+        for c in range(9):
+            v = board[r][c]
+            if v == 0:
+                empties.append((r, c))
+                continue
+            bit = 1 << (v - 1)
+            b = r // 3 * 3 + c // 3
+            if (rows[r] | cols[c] | boxes[b]) & bit:
+                return False, stats, False  # direct conflict among the givens
+            rows[r] |= bit
+            cols[c] |= bit
+            boxes[b] |= bit
+
+    def rec(k):
+        if k == len(empties):
+            return True
+        r, c = empties[k]
+        b = r // 3 * 3 + c // 3
+        avail = ALL & ~(rows[r] | cols[c] | boxes[b])
+        while avail:
+            bit = avail & -avail  # lowest candidate first
+            avail ^= bit
+            stats["assignments"] += 1
+            if stats["assignments"] > BACKTRACK_NODE_LIMIT:
+                raise _GiveUp
+            rows[r] |= bit
+            cols[c] |= bit
+            boxes[b] |= bit
+            if rec(k + 1):
+                return True
+            rows[r] &= ~bit
+            cols[c] &= ~bit
+            boxes[b] &= ~bit
+            stats["backtracks"] += 1
+        return False
+
+    try:
+        return rec(0), stats, False
+    except _GiveUp:
+        return False, stats, True
+
+
 def benchmark(board):
     """Time three strategies on the same board. Return:
         {
           "ac3_only":      {"time_ms": float, "solved": bool, "assignments": int, "backtracks": int},
-          "backtrack_only":{"time_ms": float, "solved": bool, "assignments": int, "backtracks": int},
+          "backtrack_only":{"time_ms": float, "solved": bool, "assignments": int, "backtracks": int,
+                            "gave_up": bool},
           "ac3_plus_bt":   {"time_ms": float, "solved": bool, "assignments": int, "backtracks": int},
         }
-    """
-    # TODO:
-    # - ac3_only: init domains, run ac3, NO guessing. "solved" is True only if
-    #   every mask ends up a singleton (often False on hard puzzles).
-    # - backtrack_only: plain recursive backtracking WITHOUT AC-3 (a separate
-    #   simple solver). Use the same bitmask representation for the used-digit
-    #   masks so the timings compare ALGORITHMS, not data structures.
-    #   Count assignments and backtracks.
-    # - ac3_plus_bt: your solve() from above (use the stats from its result).
-    # - Time with time.perf_counter(); report milliseconds.
-    # - Each strategy must start from a fresh copy of the board.
-    pass
+    "gave_up" is True when plain backtracking hit BACKTRACK_NODE_LIMIT.
+    Note: ac3_plus_bt also uses the MRV cell order, plain backtracking does not."""
+    # --- AC-3 only: propagate, never guess ---
+    start = time.perf_counter()
+    stats = {"assignments": 0, "backtracks": 0, "ac3_removals": 0}
+    domains = init_domains(board)
+    before = domains[:]
+    ok = ac3(domains, None, None, stats)
+    if ok:
+        _record_assigns(before, domains, None, stats)
+    solved = ok and all(_is_single(m) for m in domains)
+    t_ac3 = (time.perf_counter() - start) * 1000
+    ac3_row = {
+        "time_ms": round(t_ac3, 3),
+        "solved": solved,
+        "assignments": stats["assignments"],
+        "backtracks": 0,
+    }
+
+    # --- Plain backtracking: no AC-3 ---
+    start = time.perf_counter()
+    bt_solved, bt_stats, gave_up = _plain_backtrack(board)
+    t_bt = (time.perf_counter() - start) * 1000
+    bt_row = {
+        "time_ms": round(t_bt, 3),
+        "solved": bt_solved,
+        "assignments": bt_stats["assignments"],
+        "backtracks": bt_stats["backtracks"],
+        "gave_up": gave_up,
+    }
+
+    # --- AC-3 + backtracking (MAC), logging off so only the algorithm is timed ---
+    start = time.perf_counter()
+    mac_solved, _, mac_stats = _solve_core(board, None)
+    t_mac = (time.perf_counter() - start) * 1000
+    mac_row = {
+        "time_ms": round(t_mac, 3),
+        "solved": mac_solved,
+        "assignments": mac_stats["assignments"],
+        "backtracks": mac_stats["backtracks"],
+    }
+
+    return {"ac3_only": ac3_row, "backtrack_only": bt_row, "ac3_plus_bt": mac_row}

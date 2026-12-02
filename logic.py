@@ -54,13 +54,10 @@ import random
 import time
 from collections import deque
 
-ALL = 0b111111111  # 511: all nine values possible
+ALL = 0b111111111
 
-DIFFICULTY_CLUES = {"easy": 38, "medium": 30, "hard": 25}  # target clues left on the board
+DIFFICULTY_CLUES = {"easy": 38, "medium": 30, "hard": 25}
 
-# The plain backtracking benchmark has no pruning and can take minutes on a
-# nasty puzzle. It gives up after this many value placements so the server
-# never hangs; benchmark() then reports solved=False and gave_up=True.
 BACKTRACK_NODE_LIMIT = 2_000_000
 
 
@@ -106,12 +103,12 @@ def build_peers():
         r, c = divmod(i, 9)
         s = set()
         for k in range(9):
-            s.add(r * 9 + k)  # same row
-            s.add(k * 9 + c)  # same column
+            s.add(r * 9 + k)
+            s.add(k * 9 + c) 
         br, bc = r // 3 * 3, c // 3 * 3
         for dr in range(3):
             for dc in range(3):
-                s.add((br + dr) * 9 + bc + dc)  # same 3x3 box
+                s.add((br + dr) * 9 + bc + dc)
         s.discard(i)
         peers.append(tuple(sorted(s)))
     return peers
@@ -157,8 +154,6 @@ def revise(domains, xi, xj, log):
     """Remove values from domains[xi] that have no support in domains[xj].
     xi and xj are flat indices. Return True if domains[xi] changed."""
     mj = domains[xj]
-    # Constraint is xi != xj. A value v in xi lacks support only when xj's domain
-    # is exactly {v}. Anything else leaves xj a different value to pick.
     if _is_single(mj) and domains[xi] & mj:
         domains[xi] &= ~mj
         if log is not None:
@@ -220,7 +215,6 @@ def _dfs(domains, log, stats, on_solution):
     `on_solution(domains)` is called with the all-singleton domains of every
     solution found; if it returns True the whole search stops and _dfs returns
     True. Returns False when the search space is exhausted."""
-    # MRV: the undecided cell with the fewest candidates.
     best, best_n = -1, 10
     for i in range(81):
         n = domains[i].bit_count()
@@ -229,8 +223,6 @@ def _dfs(domains, log, stats, on_solution):
             if n == 2:
                 break
     if best == -1:
-        # Every cell is a singleton and the board is arc-consistent, so no two
-        # peers share a value: this is a complete valid grid.
         return on_solution(domains)
 
     mask = domains[best]
@@ -243,7 +235,6 @@ def _dfs(domains, log, stats, on_solution):
         stats["assignments"] += 1
         if log is not None:
             log.append({"type": "guess", "cell": cell_of(best), "value": v})
-        # Only the arcs pointing into the guessed cell can be affected.
         queue = deque((xk, best) for xk in PEERS[best])
         if ac3(child, log, queue, stats):
             _record_assigns(domains, child, log, stats, skip=best)
@@ -328,7 +319,6 @@ def validate(board):
     if not ac3(domains, None, None, None):
         return {"conflicts": [], "status": "unsolvable"}
 
-    # Passing AC-3 does NOT prove solvability, so search for real.
     n = _count_from_domains(domains, 2)
     status = {0: "unsolvable", 1: "unique"}.get(n, "multiple")
     return {"conflicts": [], "status": status}
@@ -344,8 +334,6 @@ def generate_full_grid():
     cols = [0] * 9
     boxes = [0] * 9
     grid = [[0] * 9 for _ in range(9)]
-
-    # Seeding the first row with a random permutation removes a lot of dead ends.
     first = list(range(1, 10))
     random.shuffle(first)
     for c, v in enumerate(first):
@@ -377,7 +365,7 @@ def generate_full_grid():
             boxes[b] &= ~bit
         return False
 
-    fill(9)  # row 0 is already placed
+    fill(9)
     return grid
 
 
@@ -405,7 +393,7 @@ def generate(difficulty="medium", unique=True):
         saved = board[r][c]
         board[r][c] = 0
         if unique and count_solutions(board, 2) != 1:
-            board[r][c] = saved  # removing it made the puzzle ambiguous
+            board[r][c] = saved
         else:
             clues -= 1
     return board
@@ -437,7 +425,7 @@ def _plain_backtrack(board):
             bit = 1 << (v - 1)
             b = r // 3 * 3 + c // 3
             if (rows[r] | cols[c] | boxes[b]) & bit:
-                return False, stats, False  # direct conflict among the givens
+                return False, stats, False
             rows[r] |= bit
             cols[c] |= bit
             boxes[b] |= bit
@@ -449,7 +437,7 @@ def _plain_backtrack(board):
         b = r // 3 * 3 + c // 3
         avail = ALL & ~(rows[r] | cols[c] | boxes[b])
         while avail:
-            bit = avail & -avail  # lowest candidate first
+            bit = avail & -avail
             avail ^= bit
             stats["assignments"] += 1
             if stats["assignments"] > BACKTRACK_NODE_LIMIT:
@@ -481,7 +469,6 @@ def benchmark(board):
         }
     "gave_up" is True when plain backtracking hit BACKTRACK_NODE_LIMIT.
     Note: ac3_plus_bt also uses the MRV cell order, plain backtracking does not."""
-    # --- AC-3 only: propagate, never guess ---
     start = time.perf_counter()
     stats = {"assignments": 0, "backtracks": 0, "ac3_removals": 0}
     domains = init_domains(board)
@@ -498,7 +485,6 @@ def benchmark(board):
         "backtracks": 0,
     }
 
-    # --- Plain backtracking: no AC-3 ---
     start = time.perf_counter()
     bt_solved, bt_stats, gave_up = _plain_backtrack(board)
     t_bt = (time.perf_counter() - start) * 1000
@@ -510,7 +496,6 @@ def benchmark(board):
         "gave_up": gave_up,
     }
 
-    # --- AC-3 + backtracking (MAC), logging off so only the algorithm is timed ---
     start = time.perf_counter()
     mac_solved, _, mac_stats = _solve_core(board, None)
     t_mac = (time.perf_counter() - start) * 1000

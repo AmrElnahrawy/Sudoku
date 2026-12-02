@@ -58,7 +58,7 @@ ALL = 0b111111111
 
 DIFFICULTY_CLUES = {"easy": 38, "medium": 30, "hard": 25}
 
-BACKTRACK_NODE_LIMIT = 2_000_000
+BACKTRACK_NODE_LIMIT = 2_000_000_000
 
 
 # ---------------------------------------------------------------------------
